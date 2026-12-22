@@ -73,6 +73,11 @@ const PREMIUM_SCANS_PER_MONTH = Number(Deno.env.get("PREMIUM_SCANS_PER_MONTH") |
 // flag delays *rationing* while real usage accrues, whereas a runaway loop is
 // never acceptable and costs money the moment it happens.
 const BURST_WINDOW_MS = 60_000;
+// The upload types a receipt scan can be. Anything else is refused before a
+// credit is claimed.
+const ALLOWED_TYPES = new Set([
+  "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "application/pdf",
+]);
 const BURST_MAX       = Number(Deno.env.get("SCAN_BURST_PER_MINUTE") || "8");
 
 // Parse a comma-separated model list, dropping blanks/stray spaces.
@@ -269,85 +274,9 @@ async function tryChain(attempts: Attempt[]): Promise<string> {
   );
 }
 
-// Read the caller's quota, rolling the period forward if the month changed.
-// Uses the SERVICE ROLE client because scan_usage grants no write access to
-// users — that is the whole point of the table (see db/16).
-// Returns null when quota can't be evaluated, which callers treat as "allow".
-async function getQuota(admin: any, userId: string) {
-  const monthStart = new Date();
-  monthStart.setUTCDate(1);
-  monthStart.setUTCHours(0, 0, 0, 0);
-  const period = monthStart.toISOString().slice(0, 10);   // YYYY-MM-01
-
-  // burst_* and bonus_scans arrive with db/18. Select them separately so a
-  // project that hasn't run it yet still gets the monthly quota rather than
-  // failing the whole lookup on an unknown column.
-  let data: any = null;
-  const full = await admin
-    .from("scan_usage")
-    .select("used, period_start, burst_start, burst_count, bonus_scans")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (full.error) {
-    const basic = await admin
-      .from("scan_usage")
-      .select("used, period_start")
-      .eq("user_id", userId)
-      .maybeSingle();
-    if (basic.error) return null;
-    data = basic.data;
-  } else {
-    data = full.data;
-  }
-
-  const now = Date.now();
-  const burstStart = data?.burst_start ? new Date(data.burst_start).getTime() : 0;
-  const burstFresh = burstStart > 0 && (now - burstStart) < BURST_WINDOW_MS;
-
-  // No row yet, or the stored period is an earlier month → this month is fresh.
-  // Rolling forward here means quotas reset without needing a scheduled job.
-  const newMonth = !data || String(data.period_start) < period;
-
-  return {
-    period,
-    used:  newMonth ? 0 : (Number(data.used) || 0),
-    bonus: Number(data?.bonus_scans) || 0,
-    // An expired window counts as zero — same lazy roll-forward as the month.
-    burstCount: burstFresh ? (Number(data.burst_count) || 0) : 0,
-    burstStart: burstFresh ? burstStart : 0,
-  };
-}
-
-type Quota = NonNullable<Awaited<ReturnType<typeof getQuota>>>;
-
-// Record one unit of usage. One unit per FILE — never per PDF page (a 50-page
-// PDF costs the same as a 3-page one, since the text is clipped at 24k chars).
-async function recordUsage(admin: any, userId: string, quota: Quota) {
-  const now = Date.now();
-  // Starting a new window when the old one lapsed is what makes the cap a
-  // ROLLING limit rather than a permanent one.
-  const windowLive = quota.burstStart > 0 && (now - quota.burstStart) < BURST_WINDOW_MS;
-
-  const row: Record<string, unknown> = {
-    user_id:      userId,
-    period_start: quota.period,
-    used:         quota.used + 1,
-    updated_at:   new Date().toISOString(),
-  };
-
-  // Only written when db/18 has been run; a missing column would reject the
-  // whole upsert and cost the user their scan result.
-  try {
-    row.burst_start = new Date(windowLive ? quota.burstStart : now).toISOString();
-    row.burst_count = windowLive ? quota.burstCount + 1 : 1;
-    const { error } = await admin.from("scan_usage").upsert(row, { onConflict: "user_id" });
-    if (!error) return;
-  } catch (_) { /* fall through */ }
-
-  delete row.burst_start;
-  delete row.burst_count;
-  await admin.from("scan_usage").upsert(row, { onConflict: "user_id" });
-}
+// Quota bookkeeping lives in the database now: claim_scan() / refund_scan()
+// in db/30_security_hardening.sql. It used to be read-then-write here, which
+// let parallel requests share one count.
 
 Deno.serve(async (req) => {
   cors = corsFor(req);
@@ -364,59 +293,82 @@ Deno.serve(async (req) => {
     // Deliberately BEFORE the AI call: checking afterwards would still cost a
     // request to the provider, so an over-quota user could burn real money.
     const admin = SERVICE_ROLE_KEY ? createClient(SUPABASE_URL, SERVICE_ROLE_KEY) : null;
-    let quota: Quota | null = null;
+    let quota: { used: number } | null = null;
     // Hoisted so the SUCCESS response can report the caller's real allowance.
     // It previously echoed FREE_SCANS_PER_MONTH unconditionally, which would
     // have told a premium user "3 of 20 left" while the server allowed 500.
     let monthlyLimit = FREE_SCANS_PER_MONTH;
 
-    if (admin) {
-      // Premium is read with the ADMIN client: a user can update their own
-      // profiles row, but is_premium is not writable through the API by them
-      // (no policy grants it), so this value is trustworthy here.
-      const { data: prof } = await admin
-        .from("profiles").select("is_premium").eq("id", user.id).maybeSingle();
-      const isPremium = prof?.is_premium === true;
-
-      quota = await getQuota(admin, user.id);
-
-      // 1. BURST first, and for everyone. Always on, regardless of
-      //    SCAN_LIMIT_ENABLED: that flag delays rationing while usage data
-      //    accrues, but a runaway loop is never acceptable and spends money
-      //    the moment it starts. 429 = Too Many Requests, i.e. "slow down",
-      //    which is a different remedy from "you are out of scans".
-      if (quota && quota.burstCount >= BURST_MAX) {
-        const waitSec = Math.max(1, Math.ceil((BURST_WINDOW_MS - (Date.now() - quota.burstStart)) / 1000));
-        return json({
-          error: `Too many scans at once. Try again in ${waitSec} second${waitSec === 1 ? "" : "s"}.`,
-          code: "scan_rate_limited",
-          retryAfterSeconds: waitSec,
-        }, 429);
-      }
-
-      // 2. MONTHLY allowance. Premium gets a much higher cap rather than none,
-      //    plus any scans bought on top.
-      monthlyLimit = (isPremium ? PREMIUM_SCANS_PER_MONTH : FREE_SCANS_PER_MONTH)
-        + (quota?.bonus ?? 0);
-
-      if (SCAN_LIMIT_ENABLED && quota && quota.used >= monthlyLimit) {
-        // 402 Payment Required — distinguishable from a generic failure so the
-        // app can show an upgrade prompt rather than "something went wrong".
-        return json({
-          error: isPremium
-            ? `You've used all ${monthlyLimit} scans this month.`
-            : `You've used all ${monthlyLimit} free scans this month.`,
-          code: "scan_quota_exceeded",
-          used: quota.used,
-          limit: monthlyLimit,
-          isPremium,
-        }, 402);
-      }
-    }
-
+    // Validate the upload BEFORE claiming a credit, so a malformed request
+    // never costs the user a scan.
     const { fileBase64, mimeType } = await req.json().catch(() => ({}));
     if (!fileBase64 || !mimeType) return json({ error: "Send { fileBase64, mimeType }." }, 400);
     if (fileBase64.length > 12_000_000) return json({ error: "File is too large. Try a smaller image or a single page." }, 413);
+    // Allow-list rather than any "image/*": SVG in particular is a document
+    // format that can carry script, and nothing a camera produces is SVG.
+    if (!ALLOWED_TYPES.has(String(mimeType))) {
+      return json({ error: "Unsupported file type. Upload a photo (JPEG, PNG, WebP, HEIC) or a PDF." }, 415);
+    }
+
+    // FAIL CLOSED. Without the service role we cannot count usage, and an
+    // uncounted scan endpoint is an open tap on the AI bill (audit 2026-12-22).
+    if (!admin) {
+      console.error("[scan-receipt] SUPABASE_SERVICE_ROLE_KEY missing — refusing to scan uncounted");
+      return json({ error: "Scanning is temporarily unavailable. Please try again later." }, 503);
+    }
+
+    // ── ATOMIC claim (db/30 claim_scan) ──────────────────────────────────────
+    // This used to READ the count, call the AI, then WRITE count+1. Fifty
+    // parallel requests all read the same count, all passed, and all wrote the
+    // same value — fifty scans billed, one counted. claim_scan checks the burst
+    // cap and the monthly allowance AND increments in one locked statement, so
+    // concurrent requests queue behind each other. A credit is refunded below
+    // if the scan then fails (failed scans stay free).
+    const { data: claim, error: claimErr } = await admin.rpc("claim_scan", {
+      p_user:          user.id,
+      p_free_limit:    FREE_SCANS_PER_MONTH,
+      p_premium_limit: PREMIUM_SCANS_PER_MONTH,
+      p_enforce:       SCAN_LIMIT_ENABLED,
+      p_burst_max:     BURST_MAX,
+      p_burst_window:  Math.round(BURST_WINDOW_MS / 1000),
+    });
+    if (claimErr || !claim) {
+      // Most likely db/30 has not been run yet. Fail closed, loudly in the logs.
+      console.error(`[scan-receipt] claim_scan failed (run db/30?) — ${claimErr?.message ?? "no result"}`);
+      return json({ error: "Scanning is temporarily unavailable. Please try again later." }, 503);
+    }
+
+    if (!claim.ok && claim.code === "scan_rate_limited") {
+      // Burst cap: always on, for everyone. 429 = "slow down", a different
+      // remedy from "you are out of scans".
+      const waitSec = Number(claim.retry_after) || 60;
+      return json({
+        error: `Too many scans at once. Try again in ${waitSec} second${waitSec === 1 ? "" : "s"}.`,
+        code: "scan_rate_limited",
+        retryAfterSeconds: waitSec,
+      }, 429);
+    }
+    if (!claim.ok) {
+      // 402 Payment Required — distinguishable from a generic failure so the
+      // app can show an upgrade prompt rather than "something went wrong".
+      return json({
+        error: claim.is_premium
+          ? `You've used all ${claim.limit} scans this month.`
+          : `You've used all ${claim.limit} free scans this month.`,
+        code: "scan_quota_exceeded",
+        used: claim.used,
+        limit: claim.limit,
+        isPremium: claim.is_premium === true,
+      }, 402);
+    }
+    monthlyLimit = Number(claim.limit) || monthlyLimit;
+    quota = { used: Number(claim.used) || 0 };
+
+    // From here a credit is held. Any exit other than a successful result —
+    // a thrown provider error OR an early return (unreadable PDF) — gives it
+    // back in the finally block below.
+    let scanSucceeded = false;
+    try {
 
     let content: string;
 
@@ -439,7 +391,8 @@ Deno.serve(async (req) => {
         const out = await extractText(pdf, { mergePages: true });
         text = (typeof out?.text === "string" ? out.text : Array.isArray(out?.text) ? out.text.join("\n") : "").trim();
       } catch (e) {
-        return json({ error: "Could not read this PDF.", detail: String((e as Error)?.message ?? e) }, 422);
+        console.error(`[scan-receipt] PDF parse failed — ${String((e as Error)?.message ?? e)}`);
+        return json({ error: "Could not read this PDF." }, 422);
       }
       if (text.length < 40) return json({ error: "This PDF looks like scanned images (no selectable text). Try a photo instead." }, 422);
 
@@ -455,26 +408,25 @@ Deno.serve(async (req) => {
     }
 
     const { rows, unreadable } = parseResult(content);
-
-    // Count usage only after a SUCCESSFUL scan. A provider outage or an
-    // unreadable file must not cost the user a credit — they got nothing for it.
-    // Failures throw before reaching here, so this is the only success path.
-    if (admin && quota) {
-      // Never let a bookkeeping failure lose the user's scan result.
-      try { await recordUsage(admin, user.id, quota); } catch (_) { /* ignore */ }
-    }
+    scanSucceeded = true;
 
     return json({
       ok: true,
       expenses: normalize(rows),
       unreadable,
-      // Lets the app show "3 of 20 left" without another round trip. Omitted
-      // when quota can't be evaluated (e.g. before db/16 is run).
-      quota: quota
-        ? { used: quota.used + 1, limit: monthlyLimit, enforced: SCAN_LIMIT_ENABLED }
-        : undefined,
+      // Lets the app show "3 of 20 left" without another round trip.
+      quota: { used: quota.used, limit: monthlyLimit, enforced: SCAN_LIMIT_ENABLED },
     });
+    } finally {
+      // A provider outage or unreadable file must not cost the user a credit —
+      // they got nothing for it. (The burst count is deliberately kept.)
+      if (!scanSucceeded) {
+        try { await admin.rpc("refund_scan", { p_user: user.id }); } catch (_) { /* ignore */ }
+      }
+    }
   } catch (e) {
-    return json({ error: String((e as Error)?.message ?? e) }, 500);
+    // Provider error bodies can carry internal detail; keep them in the logs.
+    console.error(`[scan-receipt] failed — ${String((e as Error)?.message ?? e)}`);
+    return json({ error: "Could not scan this file. Please try again, or enter it by hand." }, 500);
   }
 });

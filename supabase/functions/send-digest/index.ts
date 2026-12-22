@@ -156,6 +156,18 @@ function row(left: string, right: string, muted = false) {
 // it is; Brevo needs the name and the address as separate fields. Anything that
 // doesn't match Name <addr> is treated as a bare address with no name, so an
 // unexpected shape degrades instead of throwing.
+// The response body of this function is printed in the GitHub Actions log of
+// a PUBLIC repo (digests.yml), and Actions logs on a public repo are public.
+// Until 2026-12-22 it listed every recipient's full address there. Masked
+// form keeps the log useful for debugging ("r***@gmail.com was skipped")
+// without publishing anyone's email.
+function maskEmail(e: string | null | undefined): string {
+  const s = String(e ?? "");
+  const at = s.indexOf("@");
+  if (at < 1) return "***";
+  return `${s[0]}***${s.slice(at)}`;
+}
+
 function parseFrom(from: string): { email: string; name?: string } {
   const m = /^\s*(.*?)\s*<\s*([^<>\s]+)\s*>\s*$/.exec(String(from ?? ""));
   if (m) {
@@ -409,7 +421,7 @@ Deno.serve(async (req) => {
       if (kind === "monthly" && assignedDay !== todayDom) {
         skipped++;
         details.push({
-          email: p.email,
+          recipient: maskEmail(p.email),
           skipped: `not their digest day (assigned ${assignedDay}, today ${todayDom})`,
           assignedDay,
         });
@@ -431,7 +443,7 @@ Deno.serve(async (req) => {
       // monthly statement is equally pointless.
       if (mine.length === 0) {
         skipped++;
-        details.push({ email: p.email, skipped: "no new activity", since: since.toISOString() });
+        details.push({ recipient: maskEmail(p.email), skipped: "no new activity", since: since.toISOString() });
         continue;
       }
 
@@ -445,7 +457,7 @@ Deno.serve(async (req) => {
         skipped++;
         overBudget++;
         details.push({
-          email: p.email,
+          recipient: maskEmail(p.email),
           skipped: `daily budget reached (${MAX_PER_RUN})`,
           expenses: mine.length,
         });
@@ -514,7 +526,7 @@ Deno.serve(async (req) => {
         // outcome, cap included.
         sent++;
         details.push({
-          email: p.email,
+          recipient: maskEmail(p.email),
           wouldSend: subject,
           expenses: mine.length,
           since: since.toISOString(),
@@ -529,9 +541,9 @@ Deno.serve(async (req) => {
         // the same window next run rather than silently skipping it.
         await db.from("profiles").update({ [sentCol]: now.toISOString() }).eq("id", p.id);
         sent++;
-        details.push({ email: p.email, sent: subject, expenses: mine.length });
+        details.push({ recipient: maskEmail(p.email), sent: subject, expenses: mine.length });
       } catch (err) {
-        details.push({ email: p.email, error: String((err as Error)?.message ?? err) });
+        details.push({ recipient: maskEmail(p.email), error: String((err as Error)?.message ?? err) });
       }
     }
 

@@ -2048,11 +2048,17 @@ export function useExpenseStore(userId, profile) {
           };
         }
 
-        // Any other error: return whatever detail the function gave back.
-        return {
-          ok: false,
-          message: error.message || 'Could not send the invitation. Please try again.',
-        };
+        // Any other error: the real reason (e.g. "You've sent 20 invites
+        // today") is in the function's JSON body on error.context, not in the
+        // generic "non-2xx status code" message supabase-js reports.
+        let detail = error.message || 'Could not send the invitation. Please try again.';
+        try {
+          if (error.context && typeof error.context.json === 'function') {
+            const body = await error.context.json();
+            if (body?.error) detail = body.error;
+          }
+        } catch (_) { /* not JSON — keep the original */ }
+        return { ok: false, message: detail };
       }
 
       return { ok: true };

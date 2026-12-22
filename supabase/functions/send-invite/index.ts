@@ -70,6 +70,17 @@ function json(body: unknown, status = 200) {
   });
 }
 
+// Invites one account may send per rolling 24 hours. Real use is a handful;
+// the cap exists so a script can't spend the shared sending quota.
+const INVITES_PER_DAY = Number(Deno.env.get("INVITES_PER_DAY") || "20");
+
+// Trim and cap a display string. Names land in an email SUBJECT, where a
+// 500-character "name" is itself the phishing message.
+function clip(s: string, max: number): string {
+  const t = String(s ?? "").replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max - 1) + "…" : t;
+}
+
 function escapeHtml(s: string) {
   return String(s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
@@ -175,13 +186,57 @@ Deno.serve(async (req) => {
     if (userErr || !user) return json({ error: "You must be signed in." }, 401);
 
     // 2) Read + validate input.
-    const { email, groupName, inviterName, groupId, ghostMemberId } =
-      await req.json().catch(() => ({}));
-    if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    //
+    // SECURITY (audit 2026-12-22): `inviterName` and `groupName` used to be
+    // taken from the request body and printed in the subject and body of mail
+    // sent from our verified domain. That made this function a phishing relay:
+    // any signed-up account could send "PayPal Security invited you… verify at
+    // evil.example" to anyone, as often as it liked. Both are now read from the
+    // database instead, and the body's copies are IGNORED (the app still sends
+    // them; harmless).
+    const { email, groupId, ghostMemberId } = await req.json().catch(() => ({}));
+    if (typeof email !== "string" || email.length > 254 ||
+        !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
       return json({ error: "A valid email address is required." }, 400);
     }
+    const toEmail = email.trim().toLowerCase();
 
-    const inviter = (inviterName || user.email || "A friend").toString();
+    // Inviter's name: their own profile row (always readable by them).
+    const { data: me } = await supabase
+      .from("profiles").select("display_name").eq("id", user.id).maybeSingle();
+    const inviter = clip(me?.display_name || (user.email ?? "").split("@")[0] || "A friend", 60);
+
+    // Group name: only from a group the caller OWNS. The invites RLS policy
+    // (db/30) enforces the same thing on insert; checking here too gives a
+    // clear 403 instead of a confusing database error.
+    let group = "";
+    if (groupId) {
+      const { data: g } = await supabase
+        .from("groups").select("name, owner_id").eq("id", groupId).maybeSingle();
+      if (!g || g.owner_id !== user.id) {
+        return json({ error: "You can only invite people to a group you own." }, 403);
+      }
+      group = clip(g.name || "", 80);
+    }
+
+    // Per-user rate limit, counted from the invites table itself (the caller
+    // can read their own rows; index from db/17). Stops a script from burning
+    // the sending quota — which also carries everyone's sign-in codes.
+    const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const { count: sentToday } = await supabase
+      .from("invites").select("id", { count: "exact", head: true })
+      .eq("inviter", user.id).gte("created_at", since);
+    if ((sentToday ?? 0) >= INVITES_PER_DAY) {
+      return json({ error: `You've sent ${INVITES_PER_DAY} invites today. Please try again tomorrow.` }, 429);
+    }
+    // And no repeat mail to the same address within a day.
+    const { count: sameAddr } = await supabase
+      .from("invites").select("id", { count: "exact", head: true })
+      .eq("inviter", user.id).eq("email", toEmail).gte("created_at", since);
+    if ((sameAddr ?? 0) > 0) {
+      return json({ error: "You already invited this address today." }, 429);
+    }
+
     const subject = `${inviter} invited you to split expenses on Splitab`;
 
     // Invites now arrive from TWO places, and only one of them has a group:
@@ -191,7 +246,6 @@ Deno.serve(async (req) => {
     // connection invite claimed "added you to a group" when no group existed.
     // Saying something untrue in the first email a stranger receives is exactly
     // how mail gets reported as spam.
-    const group    = (groupName || "").toString().trim();
     const hasGroup = group.length > 0;
     const intro = hasGroup
       ? `<strong>${escapeHtml(inviter)}</strong> added you to <strong>${escapeHtml(group)}</strong> and wants to split expenses with you. Sign up (free) to see what you're owed and settle up easily.`
@@ -204,13 +258,17 @@ Deno.serve(async (req) => {
     const { error: invErr } = await supabase.from("invites").insert({
       token,
       inviter: user.id,
-      email: String(email).toLowerCase(),
+      email: toEmail,
       group_id: groupId ?? null,
       ghost_member_id: ghostMemberId ?? null,
     });
     if (invErr) {
       // Most likely the invites table doesn't exist yet (db/09 not run).
-      return json({ error: "Invite setup incomplete — run db/09_invites.sql in Supabase.", detail: invErr.message }, 500);
+      // 42501 = the invites RLS policy (db/30) refused it: wrong group/ghost.
+      console.error(`[send-invite] invite insert failed — ${invErr.code}: ${invErr.message}`);
+      return invErr.code === "42501"
+        ? json({ error: "You can only invite people to a group you own." }, 403)
+        : json({ error: "Could not create the invite. Please try again." }, 500);
     }
     const inviteLink = `${APP_URL}?invite=${token}`;
 
@@ -245,14 +303,15 @@ Deno.serve(async (req) => {
       </table>`;
 
     // 3) Send it — Brevo first, Resend if Brevo is unavailable or errors.
-    const result = await sendEmail(email, subject, html);
+    const result = await sendEmail(toEmail, subject, html);
 
     if (!result.ok) {
-      return json({ error: "Could not send the invite email.", detail: result.detail }, 502);
+      return json({ error: "Could not send the invite email." }, 502);
     }
 
     return json({ ok: true });
   } catch (e) {
-    return json({ error: String((e as Error)?.message ?? e) }, 500);
+    console.error(`[send-invite] failed — ${String((e as Error)?.message ?? e)}`);
+    return json({ error: "Could not send the invite. Please try again." }, 500);
   }
 });

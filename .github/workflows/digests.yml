@@ -116,7 +116,14 @@ jobs:
             -d "{\"kind\":\"${KIND}\",\"dryRun\":${DRY}}")
 
           echo "HTTP ${status}"
-          cat response.json
+          # This log is PUBLIC (public repo). Never print the raw body: until
+          # 2026-12-22 it listed every recipient's email address. send-digest
+          # now masks them, and this prints only the summary counts plus each
+          # entry's outcome with any address-like field removed, as a second
+          # layer in case an old function version is still deployed.
+          jq 'if (.details | type) == "array"
+              then .details |= map(del(.email, .recipient)) else . end' response.json \
+            || echo "(response was not JSON — not printed)"
           echo
 
           if [ "${status}" != "200" ]; then

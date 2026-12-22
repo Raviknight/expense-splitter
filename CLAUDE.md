@@ -123,6 +123,7 @@ don't return data).
 | `db/24_record_attribution.sql` | Adds `expenses.created_by` so "recorded by …" can be shown when the payer is someone else. | Once. |
 | `db/25_declined_revokes_profile_access.sql` | Declining a connection request now revokes profile visibility rather than leaving it open. | Once. |
 | `db/27_fix_payment_notes_write_policies.sql` | **Fixes a live bug: a payment note could be set once and never edited.** `payment_notes` was missing its UPDATE and DELETE policies — db/21b creates six policies and only the first four exist, the signature of a script that aborted partway. With RLS on and no UPDATE policy, Postgres refuses the update arm of the app's upsert with `42501 … (USING expression)`. Adds the two missing policies and verifies by listing `pg_policies`. | **Run this.** Editing a payment note fails for everyone until it is applied. |
+| `db/30_security_hardening.sql` | **Security audit 2026-12-22.** Stops self-accepted connections; locks `profiles` to the everyday columns (so nobody can set `is_premium` or `email` on themselves) and keeps `email` synced from Auth; removes anonymous access to the helper functions; requires invites to come from the group's owner and expire after 14 days; adds `claim_scan()`/`refund_scan()` so the scan quota is counted atomically. | **Once, BEFORE pushing the matching Edge Function changes** — `scan-receipt` fails closed (503) until `claim_scan()` exists. Verify with the queries at the bottom of the file. |
 | `db/26_recategorise_moved_merchants.sql` | **One-time, optional.** Moves EXISTING expenses whose merchant changed category on 2026-09-16 (airlines Transportation→Flights, cinemas Attractions→Entertainment, IKEA/Home Depot Shopping→Household). Preview statement first, update second — run them separately. Skips anything you have re-categorised by hand. | Once, only if you want old rows moved. Nothing breaks if you never run it. |
 
 > `db/02` is personal to the owner. The app itself never seeds anyone's data — new users
@@ -530,8 +531,16 @@ friends.
 ### Cloudflare WAF rate limiting — NOT AVAILABLE
 
 Rate limiting rules are a paid add-on on the Free plan, so this is closed rather than
-deferred. Mitigations already in place: Cloudflare **Bot Fight Mode** (free, enabled), and
-Supabase auth rate limits (see §3), which sit at the layer that actually matters.
+deferred. Mitigation in place: Supabase auth rate limits (see §3), which sit at the layer
+that actually matters.
+
+> **Corrected 2026-12-22:** this used to list Cloudflare **Bot Fight Mode** as a
+> mitigation. It does nothing here: `splitab.app` resolves straight to GitHub Pages' IPs
+> (185.199.108–111.153), i.e. the DNS record is **DNS-only (grey cloud)**, so no request
+> passes through Cloudflare at all. The same is why the site sends no security headers
+> (HSTS, CSP, X-Frame-Options). Turning the proxy on (orange cloud, SSL mode "Full") is
+> what would make Bot Fight Mode and header Transform Rules real. Check with
+> `nslookup splitab.app` — Cloudflare IPs mean proxied, 185.199.x.x means not.
 
 > 📋 **Open work lives in [BACKLOG.md](BACKLOG.md), not here.** This section records
 > *decisions and their reasoning* — the "why we chose this" that would otherwise be
