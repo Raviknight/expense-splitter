@@ -93,7 +93,9 @@ jobs:
               _*|.*) echo "skipping ${fn}"; continue ;;
             esac
             echo "::group::deploy ${fn}"
-            supabase functions deploy "${fn}" --project-ref "${PROJECT_REF}"
+            # --yes: since CLI v3.x a deploy asks for confirmation and, with no
+            # terminal to answer it, exits 1 having changed nothing (2026-12-22).
+            supabase functions deploy "${fn}" --project-ref "${PROJECT_REF}" --yes
             echo "::endgroup::"
           done
 
