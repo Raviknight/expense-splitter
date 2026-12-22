@@ -61,7 +61,11 @@ jobs:
 
       - uses: supabase/setup-cli@v1
         with:
-          version: latest
+          # Pinned, not "latest": resolving "latest" calls the GitHub API and
+          # failed on 2026-12-22 with "rate limit exceeded", and an unpinned CLI
+          # changed behaviour under us the same day (deploys began requiring
+          # --yes). Bump deliberately after checking the CLI changelog.
+          version: 3.7.0
 
       - name: Deploy each function
         env:
